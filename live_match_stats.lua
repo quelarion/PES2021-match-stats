@@ -189,7 +189,7 @@ local NEXT_MODE = { momentum = "extra", extra = "pitch", pitch = "main", main = 
 -- ---------- Polling and timing constants ----------
 local POLLING_STEP = 5 -- match seconds between momentum and event samples
 local POLL_EOM, POLL_EVENT, POLL_FULL = 1, 2, 3 -- end of match only, + event polling, + momentum polling
-local POLL_LABEL = { "end-of-match", "events", "continuous" }
+local POLL_LABEL = { "end-of-match", "events", "momentum" }
 local MOMENTUM_ALPHA = 0.075
 -- Nominal clock end of each period, extra time included; each period opens at the previous end.
 local PERIOD_END = { [1] = 45 * 60, [2] = 90 * 60, [3] = 105 * 60, [4] = 120 * 60 }
