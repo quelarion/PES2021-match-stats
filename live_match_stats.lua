@@ -1,6 +1,7 @@
 -- Live match stats overlay for PES 2021 Sider: live team and player stats, momentum, pitch areas, ratings and match output files.
 -- Reads player stats from game memory and the bin files, finds the team blocks, and writes match.json, match.log and team_blocks_address_log.csv; calcio.log only when DEBUG_CALCIO_LOG is true.
-
+-- Author: Quelarion
+-- Credits: research for PES2017 from https://implyingrigged.info/wiki/SEN%3AP-AI/Game_Memory_Layout/PES2017, tips for PES2021 by Yopen71
 -- ---------- Module setup and JSON helpers ----------
 local m = {}
 local C = ffi.C
