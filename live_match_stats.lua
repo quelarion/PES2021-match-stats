@@ -1,12 +1,13 @@
 -- Live match stats overlay for PES 2021 Sider: live team and player stats, momentum, pitch areas, ratings and match output files.
--- Reads player stats from game memory and the bin files, finds the team blocks, and writes match.json, match.log and team_blocks_address_log.csv; calcio.log only when DEBUG_CALCIO_LOG is true.
+-- Reads player stats from game memory and the bin files, finds the team blocks, and writes match.json, match.log and team_blocks_address_log.csv;
 -- Author: Quelarion
 -- Credits: research for PES2017 from https://implyingrigged.info/wiki/SEN%3AP-AI/Game_Memory_Layout/PES2017, tips for PES2021 by Yopen71
+
 -- ---------- Module setup and JSON helpers ----------
 local m = {}
 local C = ffi.C
 ffi.cdef("int CreateDirectoryA(const char*, void*);")
-local VERSION = "0.7"
+local VERSION = "0.7.5"
 local JSON_NULL = {}
 local JSON_ARRAY = {} -- marker key; sider's sandbox has no setmetatable
 
@@ -31,12 +32,15 @@ local PLAYER_LAYOUT = { record = 312, id = 8, name = 0xFB, nameLen = 29 } -- 28 
 -- Team block in game memory: 40 slots of STRIDE bytes each
 local STRIDE, TEAM_SIZE, ID_OFFSET = 0x2134, 40, 0x4
 local PERIODS = 9 -- period blocks per stat, one uint32 each
+local EOM_PERIODS = PERIODS - 1 -- the last period is the penalty shootout, left out of end-of-match totals
 local SLOT_STATE_OFFSET, EMPTY_SLOT = 0x18EC, 0xFF
 local RATING_OFFSET = 0x1934
 local STARTING_OFFSET, PLAYING_POS_OFFSET = 0x1933, 0x18F8 -- Starting 11 flag (1 = starter), Current Playing Position (13 = benched)
 
 -- ---------- Keys, search window and output folder ----------
-local KEYS = { mode = 0x76, load = 0x77, poll = 0x78 } -- F7, F8, F9
+-- F7, F8, F9, F10; scan page: - and = change SCAN_INTERVAL, 9 and 0 change SCAN_BUDGET_MS
+local KEYS = { mode = 0x76, load = 0x77, poll = 0x78, save = 0x79,
+    intervalDown = 0xBD, intervalUp = 0xBB, budgetDown = 0x39, budgetUp = 0x30 }
 
 local MEM_COMMIT, PAGE_READWRITE, PAGE_EXECUTE_READWRITE = 0x1000, 0x04, 0x40
 local HINT = { start = 0x7FF4A0000000, limit = 0x7FF500000000, home = 0xB5C0, away = 0x4C10, awayOffset = 0x59650 } -- search window, block starts (low 16 bits), away offset from home
@@ -49,15 +53,17 @@ local SCAN_RANGES = {
     { 0x7FF4B0005BC0, 0x7FF4C0000000 },
     { 0x7FF4A0005BC0, 0x7FF4B0000000 },
 }
-local SCAN_CHUNK, NEEDLE_OVERLAP = 4 * 1024 * 1024, 3 -- bytes per memory.search call, and overlap that keeps edge hits
-local SCAN_INTERVAL = 1 -- frames between chunk searches, 1/60 s at 60 fps
+local SCAN_CHUNK = 4 * 1024 * 1024 -- bytes of address range per scan step
+local SCAN_INTERVAL = 1 -- frames between scan steps
+local SCAN_BUDGET_MS = 2 -- milliseconds of scanning per step, so no frame stalls
+local SCAN_LIMITS = { interval = 60, budgetMs = 20 } -- largest values the scan page and settings.ini accept
 local CHUNKS = {}
 for _, r in ipairs(SCAN_RANGES) do
     local lo = r[1]
     repeat
         local hi = math.min(lo + SCAN_CHUNK, r[2])
         CHUNKS[#CHUNKS + 1] = { lo, hi }
-        lo = hi - NEEDLE_OVERLAP
+        lo = hi
     until hi >= r[2]
 end
 local BLOCK_LOG_FILE, SEED_LIMIT = "team_blocks_address_log.csv", 32
@@ -185,7 +191,7 @@ for _, e in ipairs(STATS) do
     if e.team == "*" then POSS_OFFS[#POSS_OFFS + 1] = e.off end
 end
 
-local NEXT_MODE = { momentum = "extra", extra = "pitch", pitch = "main", main = "ratings", ratings = "momentum" }
+local NEXT_MODE = { momentum = "extra", extra = "pitch", pitch = "main", main = "ratings", ratings = "scan", scan = "momentum" }
 
 -- ---------- Polling and timing constants ----------
 local POLLING_STEP = 5 -- match seconds between momentum and event samples
@@ -284,9 +290,12 @@ local S = {
     matchJsonSaved = false,
     periodEnd = {},      -- period -> highest clock seen, gives each period's real length
     momentumEvents = {}, -- { t, minute, symbol, side, text } filled by cpoll.sample
+    penalties = {},      -- shootout kicks { taker, keeper, outcome } filled by cpoll.recordPenalties
+    shootoutStarted = nil, -- true once the clock reaches 90:00 or the clock stops
     pollLevel = POLL_FULL, -- POLL_EOM, POLL_EVENT or POLL_FULL, cycled with F9
     cont = nil,          -- { home, away } possession credit per period, from event or momentum polling
     status = "waiting for teams and PlayerAssignment.bin",
+    advanced = false, -- advanced_settings in [advanced] of settings.ini, shows the scan page
 }
 
 local names, namesLoaded = {}, false -- player ID -> name, from Player.bin
@@ -464,81 +473,41 @@ local function readable(addr, len)
     return true
 end
 
--- Returns true if the slots at base hold every roster ID, counting multiplicity.
-local function holdsRoster(base, need, total)
+-- True if the block at base fits the roster pattern: 11 starters with one keeper and one captain, and 7 or more benched players.
+local function isRosterBlock(base)
     if not readable(base, TEAM_SIZE * STRIDE) then return false end
-    local left = {}
-    for id, n in pairs(need) do left[id] = n end
-    local missing = total
+    local span = STARTING_OFFSET - SLOT_STATE_OFFSET + 1 -- bytes from minute on to starting 11; fields below index into this span
+    local firstPos = memory.read(base + PLAYING_POS_OFFSET, 1):byte(1)
+    local firstId = memory.unpack("u32", memory.read(base + ID_OFFSET, 4))
+    if firstId == 0 or (firstPos ~= 0 and firstPos ~= 13) then return false end
+    local starters, keepers, captains, benched = 0, 0, 0, 0
     for i = 0, TEAM_SIZE - 1 do
-        local id = memory.unpack("u32", memory.read(base + i * STRIDE + ID_OFFSET, 4))
-        if (left[id] or 0) > 0 then
-            left[id] = left[id] - 1
-            missing = missing - 1
-            if missing == 0 then return true end
+        local slot = base + i * STRIDE
+        local st = memory.read(slot + SLOT_STATE_OFFSET, span)
+        local on, pos = st:byte(1), st:byte(PLAYING_POS_OFFSET - SLOT_STATE_OFFSET + 1)
+        local captain, starting = st:byte(0x1932 - SLOT_STATE_OFFSET + 1), st:byte(span)
+        if starting == 1 then
+            starters = starters + 1
+            if starters > 11 or on ~= 0 or pos >= 13 then return false end
+            if memory.unpack("u32", memory.read(slot + ID_OFFSET, 4)) == 0 then return false end
+            if pos == 0 then keepers = keepers + 1 end
+            if captain == 1 then captains = captains + 1 end
+            if keepers > 1 or captains > 1 then return false end
+        elseif starting == 0 and pos == 13 and on == EMPTY_SLOT then
+            benched = benched + 1
         end
-        if TEAM_SIZE - 1 - i < missing then return false end
     end
-    return false
+    return starters == 11 and keepers == 1 and captains == 1 and benched >= 7
 end
 
--- Slot index for each (slot * STRIDE) mod 0x10000, so a hit maps to its slot in one lookup.
-local SLOT_OF_RESIDUE = {}
-for k = 0, TEAM_SIZE - 1 do
-    SLOT_OF_RESIDUE[(k * STRIDE) % 0x10000] = k
+-- True if a roster block sits at base and another at the fixed away offset from it.
+local function isBlockPair(base)
+    return isRosterBlock(base) and isRosterBlock(base + HINT.awayOffset)
 end
 
 local cpoll = { frames = 0, penaltySaves = {}, cache = {} } -- match event log: monitor, logged subs and last counts, functions in the do block below
 
--- Calls visit with each needle hit in [lo, hi) inside committed read/write memory, ascending, until visit returns a block.
-local function searchChunk(needle, lo, hi, visit)
-    local addr = lo
-    while addr < hi do
-        if C.VirtualQuery(ffi.cast("void*", addr), mbi, mbiSize) == 0 then return nil end
-        local info = mbi[0]
-        local base = tonumber(ffi.cast("uint64_t", info.BaseAddress))
-        local size = tonumber(info.RegionSize)
-        if size == 0 then return nil end
-        if info.State == MEM_COMMIT and (info.Protect == PAGE_READWRITE or info.Protect == PAGE_EXECUTE_READWRITE) then
-            local stop = math.min(base + size, hi)
-            -- memory.search reads past its start positions, so stop short of the piece end
-            local limit = stop - #needle + 1
-            local at = addr
-            while at < limit do
-                local p = memory.search(needle, at, limit)
-                if not p then break end
-                local hit = tonumber(ffi.cast("uint64_t", p))
-                local found = visit(hit)
-                if found then return found end
-                at = hit + 1
-            end
-        end
-        addr = base + size
-    end
-    return nil
-end
-
--- Returns a visitor that tests the block starts a hit can belong to; low limits them to the hint residue.
-local function blockVisitor(need, total, low, seen)
-    return function(hit)
-        local first, last = 0, TEAM_SIZE - 1
-        if low then
-            local k = SLOT_OF_RESIDUE[(hit - ID_OFFSET - low) % 0x10000]
-            if not k then return nil end
-            first, last = k, k
-        end
-        for k = first, last do
-            local base = hit - ID_OFFSET - k * STRIDE
-            if not seen[base] then
-                seen[base] = true
-                if holdsRoster(base, need, total) then return base end
-            end
-        end
-        return nil
-    end
-end
-
--- Returns home and away block starts from earlier searches, most frequent pair first.
+-- Returns home block starts from earlier searches, most frequent first.
 local function loadSeeds(ctx)
     local entries, byKey = {}, {}
     local f = io.open(outputPath(ctx, BLOCK_LOG_FILE), "rt")
@@ -567,15 +536,13 @@ local function loadSeeds(ctx)
         if x.count ~= y.count then return x.count > y.count end
         return x.last > y.last
     end)
-    local homes, aways = {}, {}
-    for i = 1, math.min(SEED_LIMIT, #entries) do
-        homes[i], aways[i] = entries[i].home, entries[i].away
-    end
-    return homes, aways
+    local homes = {}
+    for i = 1, math.min(SEED_LIMIT, #entries) do homes[i] = entries[i].home end
+    return homes
 end
 
 -- ---------- Search driver ----------
-local startSide, sideDone, finishSearch -- forward declarations
+local finishSearch -- forward declaration
 
 -- Returns the match clock as period and mm:ss.
 local function matchClock()
@@ -590,27 +557,21 @@ local function matchStarted()
     return s ~= nil and (s.period > 1 or s.clock_minutes * 60 + s.clock_seconds > 0)
 end
 
--- Returns the block start holding ids from the cheap checks (cached, exact, logged seeds), or nil.
-local function quickFind(ids, cached, exact, seeds)
-    local need, total = countIds(ids), #ids
-    if cached and holdsRoster(cached, need, total) then return cached end
-    if exact and holdsRoster(exact, need, total) then return exact end
+-- Returns the home block start from the cached and logged seeds if its block pair fits, or nil.
+local function quickFind(cached, seeds)
+    if cached and isBlockPair(cached) then return cached end
     for _, s in ipairs(seeds) do
-        if holdsRoster(s, need, total) then return s end
+        if isBlockPair(s) then return s end
     end
     return nil
 end
 
--- Sets up the spread scan for one side; scanStep drives it.
-local function beginScan(side, ids, low)
-    local need, total = countIds(ids), #ids
-    S.scan = {
-        side = side, needle = memory.pack("u32", ids[1]), visit = blockVisitor(need, total, low, {}),
-        next = 1, wait = 1, frames = 0, cpu = 0,
-    }
+-- Starts the spread scan; scanStep drives it.
+local function beginScan()
+    S.scan = { next = 1, wait = 1, frames = 0, cpu = 0 }
 end
 
--- Searches one chunk every SCAN_INTERVAL frames for the active scan.
+-- Checks home block starts (low 16 bits = HINT.home) every SCAN_INTERVAL frames, up to SCAN_BUDGET_MS milliseconds each time.
 local function scanStep()
     local job = S.scan
     if not job then return end
@@ -619,19 +580,31 @@ local function scanStep()
     if job.wait > 0 then return end
     job.wait = SCAN_INTERVAL
     local t = os.clock()
-    local c = CHUNKS[job.next]
-    local found = searchChunk(job.needle, c[1], c[2], job.visit)
-    job.next = job.next + 1
+    local found
+    while not found and job.next <= #CHUNKS and os.clock() - t < SCAN_BUDGET_MS / 1000 do
+        local c = CHUNKS[job.next]
+        job.addr = job.addr or c[1] + (HINT.home - c[1]) % 0x10000
+        if job.addr < c[2] then
+            if isBlockPair(job.addr) then found = job.addr end
+            job.addr = job.addr + 0x10000
+        else
+            job.next, job.addr = job.next + 1, nil
+        end
+    end
     job.cpu = job.cpu + (os.clock() - t)
     if not found and job.next <= #CHUNKS then
         S.status = string.format("searching... %d%%", math.floor(job.next * 100 / #CHUNKS))
-        if job.next % 32 == 0 then log(string.format("%s scan: chunk %d of %d, %d frames", job.side, job.next, #CHUNKS, job.frames)) end
+        if job.next % 32 == 0 and job.logged ~= job.next then
+            job.logged = job.next
+            log(string.format("scan: chunk %d of %d, %d frames", job.next, #CHUNKS, job.frames))
+        end
         return
     end
     S.scan = nil
     local f = S.find
-    f.chunks, f.frames, f.cpu = f.chunks + job.next - 1, f.frames + job.frames, f.cpu + job.cpu
-    sideDone(job.side, found)
+    f.chunks, f.frames, f.cpu = f.chunks + (found and job.next or job.next - 1), f.frames + job.frames, f.cpu + job.cpu
+    if found then f.results.home, f.results.away = found, found + HINT.awayOffset end
+    finishSearch()
 end
 
 local function describe(side, teamId, count, base)
@@ -659,28 +632,6 @@ local function readMatchSettings(ctx)
     }
 end
 
--- Records one side's block; starts the away side or ends the search.
-function sideDone(side, base)
-    local f = S.find
-    f.results[side] = base
-    if side == "home" and base then return startSide("away") end
-    finishSearch()
-end
-
--- Looks up one side with the cheap checks, else starts its spread scan.
-function startSide(side)
-    local f = S.find
-    local ids, cached, low, exact, seeds
-    if side == "home" then
-        ids, cached, low, seeds = f.homeIds, S.lastHome, HINT.home, f.homeSeeds
-    else
-        ids, cached, low, exact, seeds = f.awayIds, S.lastAway, HINT.away, f.results.home + HINT.awayOffset, f.awaySeeds
-    end
-    local base = quickFind(ids, cached, exact, seeds)
-    if base then return sideDone(side, base) end
-    beginScan(side, ids, low)
-end
-
 -- Appends the home and away block starts of a successful search to the block log.
 local function logBlock(ctx, a, b)
     local path = outputPath(ctx, BLOCK_LOG_FILE)
@@ -700,6 +651,8 @@ function finishSearch()
     S.find = nil
     local a, b = f.results.home, f.results.away
     S.lastHome, S.lastAway = a, b
+    local clock = match and match.stats and match.stats()
+    S.scanDoneClock = (a and b and clock) and string.format("%02d:%02d", clock.clock_minutes, clock.clock_seconds) or nil
     S.momentum = nil
     S.cont = { home = zeros(), away = zeros() }
     cpoll.lastT, cpoll.nextAt = nil, nil
@@ -710,6 +663,7 @@ function finishSearch()
         cpoll.counts = nil
         cpoll.penaltySaves = {}
         cpoll.cache = {}
+        S.penalties, S.shootoutStarted = {}, nil
         cpoll.monitor = {
             { base = a, need = countIds(f.homeIds), teamId = S.homeId },
             { base = b, need = countIds(f.awayIds), teamId = S.awayId },
@@ -746,12 +700,17 @@ local function search(ctx)
         return
     end
 
-    local homeSeeds, awaySeeds = loadSeeds(ctx)
+    local homeSeeds = loadSeeds(ctx)
     S.find = {
-        ctx = ctx, homeIds = homeIds, awayIds = awayIds, homeSeeds = homeSeeds, awaySeeds = awaySeeds,
+        ctx = ctx, homeIds = homeIds, awayIds = awayIds, homeSeeds = homeSeeds,
         results = {}, startClock = matchClock(), cpu = 0, frames = 0, chunks = 0,
     }
-    startSide("home")
+    local base = quickFind(S.lastHome, homeSeeds)
+    if base then
+        S.find.results.home, S.find.results.away = base, base + HINT.awayOffset
+        return finishSearch()
+    end
+    beginScan()
 end
 
 -- Starts one search per match once the clock is non-zero, teams and rosters are known.
@@ -776,7 +735,7 @@ end
 local function addSums(team, rec)
     for _, off in ipairs(SUM_OFFS) do
         local row = team.sums[off]
-        for p = 1, PERIODS do
+        for p = 1, EOM_PERIODS do
             local at = off + (p - 1) * 4
             row[p] = row[p] + memory.unpack("u32", rec:sub(at + 1, at + 4))
         end
@@ -788,7 +747,7 @@ local function statValueOf(rec, stat)
     if stat.type == "uint32" then return memory.unpack("u32", rec:sub(stat.off + 1, stat.off + 4)) end
     if stat.type == "float32" then return memory.unpack("f", rec:sub(stat.off + 1, stat.off + 4)) end
     local total = 0
-    for p = 1, PERIODS do
+    for p = 1, EOM_PERIODS do
         local at = stat.off + (p - 1) * 4
         total = total + memory.unpack("u32", rec:sub(at + 1, at + 4))
     end
@@ -1104,7 +1063,7 @@ local function eomMatchData(home, away)
                 others[#others + 1] = newEvent(JSON_NULL, "penalty failed", p.id, side.id)
             end
             if p.minuteIn > 0 then subs[#subs + 1] = newEvent(p.minuteIn, "sub in", p.id, side.id) end
-            if p.minuteOff ~= EMPTY_SLOT then subs[#subs + 1] = newEvent(p.minuteOff, "sub off", p.id, side.id) end
+            if p.minuteOff ~= EMPTY_SLOT and t[0x830] == 0 and t[0x80C] <= 1 then subs[#subs + 1] = newEvent(p.minuteOff, "sub off", p.id, side.id) end
         end
     end
     table.sort(subs, function(a, b) return a.minute < b.minute end)
@@ -1130,6 +1089,20 @@ local function matchJsonObject()
     if #mIdx > 0 then
         momentum = { M = table.concat(mM, ","), T = table.concat(mT, ","), IDX = table.concat(mIdx, ",") }
     end
+    local homeGoals = sumOf(home.sums[0x8]) + sumOf(away.sums[0x2C])
+    local awayGoals = sumOf(away.sums[0x8]) + sumOf(home.sums[0x2C])
+    if homeGoals == awayGoals then
+        for _, kick in ipairs(S.penalties) do
+            if kick.is_goal then
+                if kick.taker_team_ID == S.homeId then homeGoals = homeGoals + 1 else awayGoals = awayGoals + 1 end
+            end
+        end
+    end
+    local finalResult = homeGoals > awayGoals and "1" or homeGoals < awayGoals and "2" or "X"
+    local shootout = {}
+    for i, kick in ipairs(S.penalties) do
+        shootout[string.format("pen%02d", i - 1)] = kick
+    end
     return {
         match = {
             timestamp = timestamp,
@@ -1143,6 +1116,8 @@ local function matchJsonObject()
             cards = data.cards,
             events = data.events,
             momentum = momentum,
+            final_result = finalResult,
+            ["penalty-shootout"] = S.pollLevel >= POLL_EVENT and shootout or JSON_NULL,
         },
     }
 end
@@ -1260,10 +1235,22 @@ local function buildOverlayTable()
     return table.concat(lines, "\n")
 end
 
+-- Scan page: the scan settings and the keys that change them.
+local function scanPanel()
+    local progress = S.scan and string.format("running, chunk %d of %d", S.scan.next, #CHUNKS)
+        or (S.scanDoneClock and "completed at " .. S.scanDoneClock)
+        or "idle"
+    return table.concat({
+        string.format("SCAN_INTERVAL  %d frames     [-] less  [=] more", SCAN_INTERVAL),
+        string.format("SCAN_BUDGET    %d ms         [9] less  [0] more", SCAN_BUDGET_MS),
+        "scan: " .. progress,
+    }, "\n")
+end
+
 local function keyHint()
     local modeLabel = S.mode == "pitch" and "pitch area" or S.mode
     local lock = matchStarted() and " (locked)" or ""
-    return "[F7] page: " .. modeLabel .. " | [F8] collect data | [F9] polling: " .. POLL_LABEL[S.pollLevel] .. lock
+    return "[F7] page: " .. modeLabel .. " | [F8] collect data | [F9] polling: " .. POLL_LABEL[S.pollLevel] .. lock .. " | [F10] save"
 end
 
 local function clockText(stats)
@@ -1753,6 +1740,27 @@ local RESULT_FILES = {
     ["common\\script\\flow\\Match\\MatchResult.json"] = true,
 }
 
+-- Reads settings.ini; pass "scan" to read only the [scan] section. The [advanced] flag is always read.
+local function readSettings(ctx, only)
+    local f = io.open(outputPath(ctx, OUT.pollFile), "rt")
+    if not f then return end
+    local section = ""
+    for line in f:lines() do
+        section = line:match("^%[(%w+)%]") or section
+        local key, value = line:match("^([%w_]+)%s*=%s*(%S+)")
+        if section == "advanced" and key == "advanced_settings" then S.advanced = (value or ""):lower() == "true" end
+        local v = tonumber(value or "")
+        if v and (not only or section == only) then
+            if section == "poll" and key == "level" and (v == POLL_EOM or v == POLL_EVENT or v == POLL_FULL) then S.pollLevel = v end
+            if section == "poll" and key == "step" and v > 0 then POLLING_STEP = v end
+            if section == "scan" and key == "interval" and v >= 1 and v <= SCAN_LIMITS.interval then SCAN_INTERVAL = math.floor(v) end
+            if section == "scan" and key == "budget_ms" and v >= 1 and v <= SCAN_LIMITS.budgetMs then SCAN_BUDGET_MS = math.floor(v) end
+            if section == "momentum" and key == "alpha" and v > 0 and v <= 1 then MOMENTUM_ALPHA = v end
+        end
+    end
+    f:close()
+end
+
 function m.data_ready(ctx, filename, data, size, total_size, offset)
     if offset + size >= total_size and RESULT_FILES[filename] and S.matchStamp
         and S.lastHome and S.lastAway and not S.matchJsonSaved then
@@ -1786,6 +1794,7 @@ function m.set_teams(ctx, home, away)
     S.homeId, S.awayId = home, away
     S.matchStamp = nil
     S.autoSearched = false
+    S.scanDoneClock = nil
     S.lastHome, S.lastAway = nil, nil
     S.momentum = nil
     S.cont = nil
@@ -1800,7 +1809,10 @@ function m.set_teams(ctx, home, away)
     cpoll.monitor, cpoll.logged, cpoll.counts, cpoll.lastT = nil, nil, nil, nil
     cpoll.penaltySaves = {}
     cpoll.cache = {}
+    cpoll.shootoutLogged = nil
+    S.penalties, S.shootoutStarted = {}, nil
     log(string.format("set_teams: home %s, away %s", tostring(home), tostring(away)))
+    if home and away then readSettings(ctx, "scan") end
     resolveTeams()
 end
 
@@ -1814,6 +1826,8 @@ function m.overlay_on(ctx)
         text = text .. "\n\n" .. pitchPanel()
     elseif S.mode == "ratings" then
         text = text .. "\n\n" .. ratingsPanel()
+    elseif S.mode == "scan" and S.advanced then
+        text = text .. "\n\n" .. scanPanel()
     elseif S.snapshot then
         S.overlayTable = S.overlayTable or buildOverlayTable()
         text = text .. "\n\n" .. S.overlayTable
@@ -1849,25 +1863,56 @@ local function setPollLevel(level)
     end
 end
 
+-- Saves match JSON as if the match had ended, also during play.
+local function manualSave(ctx)
+    if not S.matchStamp then
+        S.status = "no match clock yet, nothing to save"
+        return
+    end
+    S.matchEnded = true
+    loadStats()
+    if S.snapshot then saveMatchJson(ctx) end
+end
+
+-- Writes the poll and scan settings to settings.ini, read back by readSettings.
+local function saveSettings(ctx)
+    local f = io.open(outputPath(ctx, OUT.pollFile), "wt")
+    if not f then return end
+    f:write("[poll]\nlevel=" .. S.pollLevel .. "\nstep=" .. POLLING_STEP .. "\n"
+        .. "[scan]\ninterval=" .. SCAN_INTERVAL .. "\nbudget_ms=" .. SCAN_BUDGET_MS .. "\n"
+        .. "[momentum]\nalpha=" .. MOMENTUM_ALPHA .. "\n"
+        .. "[advanced]\nadvanced_settings=" .. tostring(S.advanced) .. "\n")
+    f:close()
+end
+
+-- Scan page keys: steps SCAN_INTERVAL or SCAN_BUDGET_MS within its limits and saves settings.
+local function stepScan(ctx, vkey)
+    if vkey == KEYS.intervalDown then SCAN_INTERVAL = math.max(1, SCAN_INTERVAL - 1)
+    elseif vkey == KEYS.intervalUp then SCAN_INTERVAL = math.min(SCAN_LIMITS.interval, SCAN_INTERVAL + 1)
+    elseif vkey == KEYS.budgetDown then SCAN_BUDGET_MS = math.max(1, SCAN_BUDGET_MS - 1)
+    elseif vkey == KEYS.budgetUp then SCAN_BUDGET_MS = math.min(SCAN_LIMITS.budgetMs, SCAN_BUDGET_MS + 1)
+    else return false end
+    saveSettings(ctx)
+    return true
+end
+
 function m.key_down(ctx, vkey)
     if not S.overlayVisible then return end
+    if S.mode == "scan" and S.advanced and stepScan(ctx, vkey) then return end
     if vkey == KEYS.load then
         loadStats()
         S.ratings = S.snapshot or S.ratings
     elseif vkey == KEYS.mode then
         local nxt = NEXT_MODE[S.mode]
+        if nxt == "scan" and not S.advanced then nxt = NEXT_MODE[nxt] end
         if nxt == "momentum" and S.pollLevel < POLL_FULL then nxt = NEXT_MODE[nxt] end
         S.mode = nxt
         if S.snapshot then S.overlayTable = buildOverlayTable() end
+    elseif vkey == KEYS.save then
+        manualSave(ctx)
     elseif vkey == KEYS.poll and not matchStarted() then
         setPollLevel(S.pollLevel % POLL_FULL + 1)
-        local f = io.open(outputPath(ctx, OUT.pollFile), "wt")
-        if f then
-            f:write("[poll]\nlevel=" .. S.pollLevel .. "\nstep=" .. POLLING_STEP .. "\n"
-                .. "[scan]\ninterval=" .. SCAN_INTERVAL .. "\n"
-                .. "[momentum]\nalpha=" .. MOMENTUM_ALPHA .. "\n")
-            f:close()
-        end
+        saveSettings(ctx)
     end
 end
 
@@ -1930,7 +1975,10 @@ do
         { off = 0x830, event = "red card", symbol = "R", tag = "[R]" },
     }
 
-    -- Refreshes blocks first to last of one stat in a player's cache and returns the match total.
+    -- Block 9 stats read on every sample once the shootout has started.
+    cpoll.SHOOTOUT_OFFS = { 0x8, 0xE0, 0x26C, 0x2B4, 0x2FC, 0x74 }
+
+    -- Refreshes blocks first to last of one stat in a player's cache and returns the match total and the penalty shootout (block 9) value.
     function cpoll.refreshStat(cached, slot, off, first, last)
         local vals = cached[off] or {}
         cached[off] = vals
@@ -1940,27 +1988,35 @@ do
         end
         local total = 0
         for p = 1, PERIODS do total = total + vals[p] end
-        return total
+        return total, vals[PERIODS]
     end
 
-    -- Returns the match totals of the event stats for one player, plus possession inputs when withPoss; blocks outside lo to hi come from cpoll.cache.
+    -- Returns the match totals and penalty shootout (block 9) values of the event stats for one player, plus possession inputs when withPoss; blocks outside lo to hi come from cpoll.cache.
     function cpoll.readEvents(slot, id, lo, hi, withPoss)
         local cached, first, last = cpoll.cache[id], lo, hi
         if not cached then
             cached, first, last = {}, 1, PERIODS
             cpoll.cache[id] = cached
         end
-        local totals = {}
+        local totals, shootout = {}, {}
         for _, e in ipairs(cpoll.EVENT_STATS) do
-            totals[e.off] = cpoll.refreshStat(cached, slot, e.off, first, last)
+            totals[e.off], shootout[e.off] = cpoll.refreshStat(cached, slot, e.off, first, last)
         end
-        for _, off in ipairs({ 0x98, 0x74, 0x2FC, 0x12BC }) do
-            totals[off] = cpoll.refreshStat(cached, slot, off, first, last)
+        for _, off in ipairs({ 0x98, 0x74, 0xE0, 0x2FC, 0x26C, 0x12BC, 0x2B4 }) do
+            totals[off], shootout[off] = cpoll.refreshStat(cached, slot, off, first, last)
         end
         for _, off in ipairs(withPoss and POSS_OFFS or {}) do
             totals[off] = cpoll.refreshStat(cached, slot, off, first, last)
         end
-        return totals
+        -- Block 9 is zero until the shootout starts; after that it is read directly even when lo to hi leaves it out.
+        for _, off in ipairs(cpoll.SHOOTOUT_OFFS) do
+            shootout[off] = 0
+            if S.shootoutStarted then
+                local _, value = cpoll.refreshStat(cached, slot, off, PERIODS, PERIODS)
+                shootout[off] = value
+            end
+        end
+        return totals, shootout
     end
 
     -- Adds a goal or card to the momentum event list on the side of the team it belongs to.
@@ -1974,18 +2030,23 @@ do
         return string.format("%s (%s)", names[id] or "?", teamName(teamId))
     end
 
-    function cpoll.writeEvent(ctx, minute, eventType, label)
+    -- Appends one line to match.log.
+    function cpoll.writeLine(ctx, line)
         local path = outputPath(ctx, matchPrefix() .. "match.log")
         local f = io.open(path, "at")
         if not f then
             log("cannot write " .. path)
             return
         end
-        f:write(string.format("%d\t%s\t%s\n", minute, eventType, label))
+        f:write(line, "\n")
         f:close()
     end
 
-    -- Returns on, off, team, keeper and totals per player ID, or nil if the block no longer holds its roster; sets side.onPitch to playing position per on-pitch slot.
+    function cpoll.writeEvent(ctx, minute, eventType, label)
+        cpoll.writeLine(ctx, string.format("%d\t%s\t%s", minute, eventType, label))
+    end
+
+    -- Returns on, off, team, keeper, totals and shootout per player ID, or nil if the block no longer holds its roster; sets side.onPitch to playing position per on-pitch slot.
     function cpoll.sampleBlock(side, lo, hi)
         if not readable(side.base, TEAM_SIZE * STRIDE) then return nil end
         local seen, out, onPitch = {}, {}, {}
@@ -1997,7 +2058,8 @@ do
             if on ~= EMPTY_SLOT then
                 local pos = memory.read(slot + PLAYING_POS_OFFSET, 1):byte(1) -- 13 is the bench
                 if pos <= 12 then onPitch[i] = pos end
-                out[id] = { on = on, off = off, teamId = side.teamId, keeper = pos == 0, totals = cpoll.readEvents(slot, id, lo, hi, S.pollLevel == POLL_EVENT) }
+                local totals, shootout = cpoll.readEvents(slot, id, lo, hi, S.pollLevel == POLL_EVENT)
+                out[id] = { on = on, off = off, teamId = side.teamId, keeper = pos == 0, totals = totals, shootout = shootout }
             end
         end
         for id, n in pairs(side.need) do
@@ -2007,13 +2069,13 @@ do
         return out
     end
 
-    -- Sub-ins have minute-in > 0; sub-outs have minute-off frozen 2+ minutes behind the clock.
+    -- Sub-ins have minute-in > 0; sub-outs have minute-off frozen 2+ minutes behind the clock, no red card and at most one yellow.
     local function pendingSubs(out, clockMinute)
         local ins, outs = {}, {}
         for id, sample in pairs(out) do
             local state = cpoll.logged[id] or {}
             if sample.on > 0 and not state.on then ins[#ins + 1] = { id = id, minute = sample.on } end
-            if clockMinute - sample.off >= 2 and not state.off then outs[#outs + 1] = { id = id, minute = sample.off } end
+            if clockMinute - sample.off >= 2 and not state.off and sample.totals[0x830] == 0 and sample.totals[0x80C] <= 1 then outs[#outs + 1] = { id = id, minute = sample.off } end
         end
         local byMinute = function(a, b) return a.minute < b.minute end
         table.sort(ins, byMinute)
@@ -2045,6 +2107,43 @@ do
         end
     end
 
+    -- A rise in shots attempted or shots from inside the box starts a kick; goals and shots on target set its outcome.
+    function cpoll.recordPenalties(samples)
+        local shot, scored, onTarget
+        for id, sample in pairs(samples) do
+            local before = cpoll.counts[id]
+            if before then
+                local s, b = sample.shootout, before.shootout
+                if s[0xE0] > b[0xE0] or s[0x2B4] > b[0x2B4] then shot = shot or id end
+                if s[0x8] > b[0x8] then scored = scored or id end
+                if s[0x26C] > b[0x26C] then onTarget = onTarget or id end
+            end
+        end
+        if not (shot or scored or onTarget) then return end
+        local goal = scored ~= nil
+        local kept = not goal and onTarget ~= nil
+        local pending = cpoll.pendingKick
+        if pending and S.penalties[#S.penalties] ~= pending then pending = nil end
+        if pending and not shot then
+            pending.is_goal, pending.is_saved, pending.is_off_target = goal, kept, not goal and not kept
+            return
+        end
+        local takerId = shot or scored or onTarget
+        local keeperId
+        for otherId, other in pairs(samples) do
+            if other.keeper and other.teamId ~= samples[takerId].teamId then keeperId = otherId end
+        end
+        local taker, keeper = samples[takerId], keeperId and samples[keeperId]
+        local kick = {
+            taker = names[takerId] or "?", takerID = takerId, taker_team_ID = taker.teamId,
+            keeper = keeper and (names[keeperId] or "?") or JSON_NULL,
+            keeperID = keeperId or JSON_NULL, keeper_team_ID = keeper and keeper.teamId or JSON_NULL,
+            is_goal = goal, is_saved = kept, is_off_target = not goal and not kept,
+        }
+        S.penalties[#S.penalties + 1] = kick
+        cpoll.pendingKick = kick
+    end
+
     function cpoll.sample(ctx)
         if not cpoll.monitor then return end
         local clock = match and match.stats and match.stats()
@@ -2062,6 +2161,9 @@ do
         end
         cpoll.logged = cpoll.logged or {}
         for _, out in ipairs(sides) do flushSubs(ctx, out, clock.clock_minutes) end
+        -- The shootout starts once the clock reaches 90:00 or the clock stops (penalties).
+        if not S.shootoutStarted and (not PERIOD_START[clock.period] or clock.clock_minutes * 60 + clock.clock_seconds >= PERIOD_END[2]) then S.shootoutStarted = true end
+        if S.shootoutStarted and cpoll.counts then cpoll.recordPenalties(samples) end
         if cpoll.counts then
             local minute = clock.clock_minutes + (clock.clock_seconds > 0 and 1 or 0)
             local t = secs and secs / 60 or axisMinutes()
@@ -2073,13 +2175,16 @@ do
                     for _ = 1, assistDelta do
                         assists[#assists + 1] = { id = id, teamId = sample.teamId }
                     end
-                    local attempts = sample.totals[0x2FC] - before.totals[0x2FC]
-                    local scored = sample.totals[0x74] - before.totals[0x74]
+                    local shootoutAttempts = sample.shootout[0x2FC] - before.shootout[0x2FC]
+                    local attempts = sample.totals[0x2FC] - before.totals[0x2FC] - shootoutAttempts
+                    local scored = sample.totals[0x74] - before.totals[0x74] - (sample.shootout[0x74] - before.shootout[0x74])
                     if attempts > 0 then penaltyAttempts[id] = { count = attempts, teamId = sample.teamId } end
                     if scored > 0 then penaltyGoals[id] = scored end
                     for _, e in ipairs(cpoll.EVENT_STATS) do
-                        for _ = 1, sample.totals[e.off] - before.totals[e.off] do
-                            events[#events + 1] = { stat = e, id = id, teamId = sample.teamId }
+                        local delta = sample.totals[e.off] - before.totals[e.off]
+                        local shootoutDelta = sample.shootout[e.off] - before.shootout[e.off]
+                        for n = 1, delta do
+                            events[#events + 1] = { stat = e, id = id, teamId = sample.teamId, shootout = n <= shootoutDelta }
                         end
                     end
                 end
@@ -2109,16 +2214,24 @@ do
             for id, attempt in pairs(penaltyAttempts) do
                 penaltySuccesses[id] = math.min(attempt.count, penaltyGoals[id] or 0)
             end
-            for _, event in ipairs(events) do
-                local label = cpoll.playerLabel(event.id, event.teamId)
-                cpoll.writeEvent(ctx, minute, event.stat.event, label)
-                cpoll.recordMomentumEvent(t, minute, event.stat, event.teamId, label)
-                if event.stat.off == 0x8 or event.stat.off == 0x2C then
-                    local isPenalty = event.stat.off == 0x8 and (penaltySuccesses[event.id] or 0) > 0
-                    if isPenalty then penaltySuccesses[event.id] = penaltySuccesses[event.id] - 1 end
-                    addMatchJsonGoal(minute, event.id, event.teamId, event.stat.off == 0x2C, isPenalty)
-                elseif event.stat.off == 0x80C or event.stat.off == 0x830 then
-                    addMatchJsonCard(minute, event.stat.event, event.id, event.teamId)
+            for _, shootout in ipairs({ false, true }) do
+                for _, event in ipairs(events) do
+                    if event.shootout == shootout then
+                        if shootout and not cpoll.shootoutLogged then
+                            cpoll.writeLine(ctx, "Penalty shootout")
+                            cpoll.shootoutLogged = true
+                        end
+                        local label = cpoll.playerLabel(event.id, event.teamId)
+                        cpoll.writeEvent(ctx, minute, event.stat.event, label)
+                        cpoll.recordMomentumEvent(t, minute, event.stat, event.teamId, label)
+                        if not event.shootout and (event.stat.off == 0x8 or event.stat.off == 0x2C) then
+                            local isPenalty = event.stat.off == 0x8 and (penaltySuccesses[event.id] or 0) > 0
+                            if isPenalty then penaltySuccesses[event.id] = penaltySuccesses[event.id] - 1 end
+                            addMatchJsonGoal(minute, event.id, event.teamId, event.stat.off == 0x2C, isPenalty)
+                        elseif event.stat.off == 0x80C or event.stat.off == 0x830 then
+                            addMatchJsonCard(minute, event.stat.event, event.id, event.teamId)
+                        end
+                    end
                 end
             end
             for id, attempt in pairs(penaltyAttempts) do
@@ -2176,20 +2289,8 @@ function m.frame(ctx)
 end
 
 function m.init(ctx)
-    local f = io.open(outputPath(ctx, OUT.pollFile), "rt")
-    if f then
-        local section = ""
-        for line in f:lines() do
-            section = line:match("^%[(%w+)%]") or section
-            local key, value = line:match("^(%w+)%s*=%s*(%S+)")
-            local v = tonumber(value or "")
-            if v and section == "poll" and key == "level" and (v == POLL_EOM or v == POLL_EVENT or v == POLL_FULL) then S.pollLevel = v end
-            if v and section == "poll" and key == "step" and v > 0 then POLLING_STEP = v end
-            if v and section == "scan" and key == "interval" and v >= 1 then SCAN_INTERVAL = v end
-            if v and section == "momentum" and key == "alpha" and v > 0 and v <= 1 then MOMENTUM_ALPHA = v end
-        end
-        f:close()
-    end
+    readSettings(ctx)
+    saveSettings(ctx)
     ctx.register("livecpk_data_ready", m.data_ready)
     ctx.register("set_teams", m.set_teams)
     ctx.register("overlay_on", m.overlay_on)

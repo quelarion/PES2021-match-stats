@@ -1,25 +1,25 @@
 variable,offset,type,note
 player ID,0x4,4 byte,
-goals,0x8,4 byte (9 uint32),
+goals,0x8,4 byte (9 uint32),includes penalty shootouts
 own goals,0x2C,4 byte (9 uint32),
 free kick goal,0x50,4 byte (9 uint32),
-penalty goal,0x74,4 byte (9 uint32),
+penalty goal,0x74,4 byte (9 uint32),"only during the match, no penalty shootouts"
 assists,0x98,4 byte (9 uint32),
 chances created,0xBC,4 byte (9 uint32),"potential assist, last pass before an attempted shot"
-shots attempted,0xE0,4 byte (9 uint32),
+shots attempted,0xE0,4 byte (9 uint32),includes penalty shootouts
 ,0x104,4 byte (9 uint32),
 ,0x128,4 byte (9 uint32),
 headed shots,0x14C,4 byte (9 uint32),
-shots with strong foot,0x170,4 byte (9 uint32),
+shots with strong foot,0x170,4 byte (9 uint32),includes penalty shootouts
 shots with weak foot,0x194,4 byte (9 uint32),
-? goal related stat,0x1B8,4 byte (9 uint32),"+1 on a penalty goal (2x), goal, free kick goal, volley goal"
+? goals caused (including own goals?),0x1B8,4 byte (9 uint32),includes penalty shootouts
 ,0x1DC,4 byte (9 uint32),
 ,0x200,4 byte (9 uint32),
 ,0x224,4 byte (9 uint32),
 ,0x248,4 byte (9 uint32),
-shots on target,0x26C,4 byte (9 uint32),
+shots on target,0x26C,4 byte (9 uint32),includes penalty shootouts
 ,0x290,4 byte (9 uint32),
-shots from inside the box,0x2B4,4 byte (9 uint32),
+shots from inside the box,0x2B4,4 byte (9 uint32),includes penalty shootouts
 free kick shots,0x2D8,4 byte (9 uint32),
 penalty shots,0x2FC,4 byte (9 uint32),
 all attempted passes,0x320,4 byte (9 uint32),
@@ -68,8 +68,8 @@ corner kicks,0x8E4,4 byte (9 uint32),
 ? high/low passes attempted,0x92C,4 byte (9 uint32),"ticks at outgoing passes, but not 1st touch"
 ? high/low passes attempted,0x950,4 byte (9 uint32),"ticks at outgoing passes, but not 1st touch"
 touch in,0x974,4 byte (9 uint32),ticks when a player touches the ball for the first time
-? some touches,0x998,4 byte (9 uint32),"ticks at outgoing passes, including 1st touch"
-? high/low passes + set pieces attempted,0x9BC,4 byte (9 uint32),"ticks at outgoing passes, including 1st touch"
+? some touches,0x998,4 byte (9 uint32),"ticks at outgoing ball actions, including 1st touch"
+? high/low passes + set pieces attempted,0x9BC,4 byte (9 uint32),"ticks at outgoing ball actions, including 1st touch"
 "? ticker, ball action related",0x9E0,4 byte (9 uint32),"written when let go fo the ball, proportional to time with the ball"
 ? incoming attempted passes,0xA04,4 byte (9 uint32),counts passes that target this player
 ? incoming completed passes,0xA28,4 byte (9 uint32),counts passes that arrived at this player
