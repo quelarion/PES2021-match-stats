@@ -1,5 +1,5 @@
 -- Live match stats overlay for PES 2021 Sider: live team and player stats, momentum, pitch areas, ratings and match output files.
--- Reads player stats from game memory and the bin files, finds the team blocks, and writes match.json, match.log and team_blocks_address_log.csv;
+-- Reads player stats from game memory, finds the team blocks, and writes match.json, match.log and team_blocks_address_log.csv;
 -- Author: Quelarion
 -- Credits: research for PES2017 from https://implyingrigged.info/wiki/SEN%3AP-AI/Game_Memory_Layout/PES2017, tips for PES2021 by Yopen71
 
@@ -7,7 +7,7 @@
 local m = {}
 local C = ffi.C
 ffi.cdef("int CreateDirectoryA(const char*, void*);")
-local VERSION = "0.7.5"
+local VERSION = "0.7.7"
 local JSON_NULL = {}
 local JSON_ARRAY = {} -- marker key; sider's sandbox has no setmetatable
 
@@ -55,7 +55,7 @@ local SCAN_RANGES = {
 }
 local SCAN_CHUNK = 4 * 1024 * 1024 -- bytes of address range per scan step
 local SCAN_INTERVAL = 1 -- frames between scan steps
-local SCAN_BUDGET_MS = 2 -- milliseconds of scanning per step, so no frame stalls
+local SCAN_BUDGET_MS = 5 -- milliseconds of scanning per step, so no frame stalls
 local SCAN_LIMITS = { interval = 60, budgetMs = 20 } -- largest values the scan page and settings.ini accept
 local CHUNKS = {}
 for _, r in ipairs(SCAN_RANGES) do
@@ -788,7 +788,7 @@ local function readTeam(base, ids, teamId)
                     team = team.name,
                     minuteIn = rec:byte(SLOT_STATE_OFFSET + 1),
                     minuteOff = rec:byte(SLOT_STATE_OFFSET + 2),
-                    starter = rec:byte(STARTING_OFFSET + 1) == 1,
+                    starter = rec:byte(STARTING_OFFSET + 1) > 0,
                     playingPos = rec:byte(PLAYING_POS_OFFSET + 1),
                     order = #team.players + 1,
                     totals = {},
@@ -980,6 +980,20 @@ local function playerDerivedStats(stats, opposingTeam)
     return derived
 end
 
+-- Goals scored by a team's kickers in the shootout, or JSON_NULL when there was no shootout.
+local function shootoutScore(teamId)
+    if #S.penalties == 0 then return JSON_NULL end
+    local goals = 0
+    for _, kick in ipairs(S.penalties) do
+        if kick.is_goal and kick.taker_team_ID == teamId then goals = goals + 1 end
+    end
+    return goals
+end
+
+local function participated(player)
+    return player.typedStats[0x1B68] > 0 or player.minuteIn < 128
+end
+
 local function jsonTeam(team, rival, teamId, side)
     local stats, players = {}, {}
     for _, stat in ipairs(JSON_TEAM_STATS) do
@@ -999,16 +1013,18 @@ local function jsonTeam(team, rival, teamId, side)
     }
     for key, value in pairs(derived) do stats[key] = value end
     for _, player in ipairs(team.ratings) do
-        if player.rating ~= 0 then
+        if participated(player) then
             local playerStats = jsonPlayerStats(player)
             for key, value in pairs(playerDerivedStats(playerStats, rival)) do playerStats[key] = value end
             if player.keeper then
                 playerStats.penalty_saves = S.pollLevel >= POLL_EVENT and (cpoll.penaltySaves[player.id] or 0) or JSON_NULL
             end
+            if playerStats.rating == 0 then playerStats.rating = JSON_NULL end
             players[string.format("player_%s%02d", side == "home" and "H" or "A", player.slot)] = {
                 name = player.name,
                 playerID = player.id,
                 motm = player.motm == true,
+                is_starter = player.starter == true,
                 stats = playerStats,
             }
         end
@@ -1017,6 +1033,7 @@ local function jsonTeam(team, rival, teamId, side)
         name = team.name,
         teamID = teamId,
         score = sumOf(team.sums[0x8]) + sumOf(rival.sums[0x2C]),
+        shootout_score = shootoutScore(teamId),
         stats = stats,
         players = players,
     }
@@ -1767,7 +1784,7 @@ function m.data_ready(ctx, filename, data, size, total_size, offset)
         S.matchJsonSaved = true
         S.matchEnded = true
         loadStats()
-        saveMatchJson(ctx)        
+        saveMatchJson(ctx)
     end
     local key = string.lower(filename)
     local label = FILES[key]
